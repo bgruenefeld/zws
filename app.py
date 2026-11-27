@@ -526,7 +526,7 @@ def start_request_logging():
 
 @app.before_request
 def require_login():
-    public_endpoints = {"login", "static", "umfrage"}
+    public_endpoints = {"login", "static", "umfrage", "kupfertoxikose"}
     if request.endpoint in public_endpoints:
         return None
 
@@ -627,7 +627,6 @@ def update_data_cache_with_user_records(records):
 
     records_df = records_df[MERGED_DF.columns].fillna("")
     records_df = pt.normalize_zbnr_columns(records_df)
-    records_df = attach_epi_scores(records_df)
 
     record_zbnrs = {
         pt.normalize_zbnr(value)
@@ -640,12 +639,9 @@ def update_data_cache_with_user_records(records):
     current_zbnrs = MERGED_DF.get("ZBNr_norm", pd.Series([""] * len(MERGED_DF), index=MERGED_DF.index))
     keep_mask = ~current_zbnrs.fillna("").map(lambda value: pt.normalize_zbnr(value) in record_zbnrs)
     MERGED_DF = pd.concat([MERGED_DF.loc[keep_mask], records_df], ignore_index=True)
-
-    for record in records_df.to_dict(orient="records"):
-        zbnr = pt.normalize_zbnr(record.get("ZBNr_norm") or record.get("ZBNr"))
-        if zbnr:
-            record["ZBNr_norm"] = zbnr
-            ZBNR_INDEX[zbnr] = record
+    # Descendant indicators depend on all dogs, including unchanged records.
+    MERGED_DF = attach_epi_scores(MERGED_DF)
+    ZBNR_INDEX, _ = pt.build_zbnr_index(MERGED_DF)
 
     PAIRING_SEARCH_CACHE_DATE = None
 
@@ -714,6 +710,15 @@ def locked_user_dogs_file():
                 fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
 
+def clean_text(value):
+    if value is None or pd.isna(value):
+        return ""
+    text = str(value).strip()
+    if text.lower() in {"", "nan", "none", "nat"}:
+        return ""
+    return text
+
+
 def normalize_dog_name_for_score(value):
     text = "" if value is None or pd.isna(value) else str(value)
     text = text.replace("\ufeff", "")
@@ -730,26 +735,66 @@ def load_epi_score_map():
     except Exception:
         return {}
 
+    if "Score" not in score_df.columns:
+        return {}
+
+    scores = pd.to_numeric(
+        score_df["Score"].str.strip().str.replace(",", ".", regex=False),
+        errors="coerce",
+    )
+    scores = scores.where(scores.map(lambda value: pd.notna(value) and math.isfinite(value)))
+    if not scores.notna().any():
+        return {}
+
+    minimum = scores.min()
+    maximum = scores.max()
+    score_range = maximum - minimum
     score_map = {}
-    for row in score_df.to_dict(orient="records"):
-        score = "" if row.get("Score") is None or pd.isna(row.get("Score")) else str(row.get("Score")).strip()
-        if not score:
+    for row, score in zip(score_df.to_dict(orient="records"), scores):
+        if pd.isna(score):
             continue
+        # With no variation, all valid entries share the lower endpoint.
+        normalized_score = (score - minimum) / score_range if score_range else 0.0
+        display_score = f"{normalized_score:.3f}".replace(".", ",")
         for column in ("Hundename", "Original_Hundename"):
             key = normalize_dog_name_for_score(row.get(column))
             if key and key not in score_map:
-                score_map[key] = score
+                score_map[key] = display_score
     return score_map
 
 
 def attach_epi_scores(df):
     score_map = load_epi_score_map()
-    if not score_map or "Name" not in df.columns:
+    if "Name" not in df.columns:
         return df
 
     df = df.copy()
     normalized_names = df["Name"].map(normalize_dog_name_for_score)
     df["EpiScore"] = normalized_names.map(score_map).fillna("")
+    epi_names = set()
+    try:
+        source = pd.read_csv(SCORES_CSV, dtype=str, encoding="utf-8-sig")
+        for value in source.get("EpiProgeny", pd.Series(dtype=str)).dropna():
+            epi_names.update(
+                normalize_dog_name_for_score(name)
+                for name in str(value).split(",") if name.strip()
+            )
+    except (OSError, ValueError):
+        pass
+    df["EpiListed"] = normalized_names.isin(epi_names)
+    affected_children = defaultdict(set)
+    for row in df.loc[df["EpiListed"]].to_dict(orient="records"):
+        for parent_column in ("vater_zbnr", "mutter_zbnr"):
+            parent = pt.normalize_zbnr(clean_text(row.get(parent_column + "_norm")) or clean_text(row.get(parent_column)))
+            if parent:
+                affected_children[parent].add(clean_text(row.get("Name")))
+    dog_ids = df.get("ZBNr_norm", df.get("ZBNr", pd.Series("", index=df.index)))
+    df["EpiDirectProgeny"] = dog_ids.map(
+        lambda value: ", ".join(sorted(affected_children.get(pt.normalize_zbnr(clean_text(value)), set())))
+    )
+    df["EpiDirectProgenyNames"] = dog_ids.map(
+        lambda value: json.dumps(sorted(affected_children.get(pt.normalize_zbnr(clean_text(value)), set())), ensure_ascii=False)
+    )
     return df
 
 
@@ -1554,15 +1599,6 @@ def safe_get(dict_obj, keys, default=""):
             if val != "":
                 return val
     return default
-
-
-def clean_text(value):
-    if value is None or pd.isna(value):
-        return ""
-    text = str(value).strip()
-    if text.lower() in {"", "nan", "none", "nat"}:
-        return ""
-    return text
 
 
 def kennel_club_health_url(zbnr, name):
@@ -2905,6 +2941,9 @@ def landing():
 def umfrage():
     return app.send_static_file("umfrage.html")
 
+@app.route("/kupfertoxikose")
+def kupfertoxikose():
+    return app.send_static_file("ATP7B_Risikorechner.html")
 
 @app.route("/dogs", methods=["GET", "POST"])
 def dog_search_home():
